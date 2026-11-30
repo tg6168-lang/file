@@ -57,11 +57,13 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
@@ -128,17 +130,27 @@ fun FileExplorerScreen(
     val secondaryLoading by viewModel.secondaryLoading.collectAsState()
     val activePaneIndex by viewModel.activePaneIndex.collectAsState()
 
-    // Clipboard & View preferences
+    // Selection & Clipboard & View preferences
+    val selectedItems by viewModel.selectedItems.collectAsState()
+    val isMultiSelectMode by viewModel.isMultiSelectMode.collectAsState()
+    val isSelectionActive = isMultiSelectMode || selectedItems.isNotEmpty()
+    val selectedItemsList = remember(selectedItems) { selectedItems.toList() }
+    val selectedPaths = remember(selectedItems) { selectedItems.map { it.path }.toSet() }
     val clipboard by viewModel.clipboard.collectAsState()
     val showHiddenFiles by viewModel.showHiddenFiles.collectAsState()
     val isGridView by viewModel.isGridView.collectAsState()
     val searchQuery by viewModel.searchQuery.collectAsState()
     val operationProgress by viewModel.operationProgress.collectAsState()
     val statusMessage by viewModel.statusMessage.collectAsState()
+    val startInFilesByDefault by viewModel.startInFilesByDefault.collectAsState()
+    val defaultStartupFolderPath by viewModel.defaultStartupFolderPath.collectAsState()
 
     var isSearching by remember { mutableStateOf(false) }
     var showSortDialog by remember { mutableStateOf(false) }
     var showMoreMenu by remember { mutableStateOf(false) }
+    var showSelectionMoreMenu by remember { mutableStateOf(false) }
+    var showBatchDeleteConfirm by remember { mutableStateOf(false) }
+    var batchFolderPickerAction by remember { mutableStateOf<Boolean?>(null) }
 
     var showCreateFolderDialog by remember { mutableStateOf(false) }
     var newFolderName by remember { mutableStateOf("") }
@@ -150,8 +162,8 @@ fun FileExplorerScreen(
     var showRenameDialog by remember { mutableStateOf<FileItem?>(null) }
     var renameInput by remember { mutableStateOf("") }
 
-    var deleteConfirmItem by remember { mutableStateOf<FileItem?>(null) }
-    var itemFolderPickerTarget by remember { mutableStateOf<Pair<FileItem, Boolean>?>(null) }
+    var deleteConfirmItems by remember { mutableStateOf<List<FileItem>?>(null) }
+    var itemFolderPickerTarget by remember { mutableStateOf<Pair<List<FileItem>, Boolean>?>(null) }
     var compressTargetFiles by remember { mutableStateOf<List<File>?>(null) }
     var compressInitialName by remember { mutableStateOf("archive.zip") }
     var compressInitialDir by remember { mutableStateOf(currentDir) }
@@ -169,6 +181,51 @@ fun FileExplorerScreen(
     val windowInstanceId = remember { UUID.randomUUID().toString() }
     var pendingCrossWindowDrop by remember { mutableStateOf<Pair<List<File>, File>?>(null) }
     var isFabExpanded by remember { mutableStateOf(false) }
+
+    val toggleItemSelection: (FileItem) -> Unit = { item ->
+        viewModel.toggleSelectItem(item)
+        if (viewModel.selectedItems.value.isEmpty()) {
+            viewModel.clearSelection()
+        }
+    }
+
+    val resolveActionTargets: (FileItem) -> List<FileItem> = { anchor ->
+        if (isSelectionActive && selectedPaths.contains(anchor.path) && selectedItemsList.isNotEmpty()) {
+            selectedItemsList
+        } else {
+            listOf(anchor)
+        }
+    }
+    val handleCopyToClipboard: (FileItem) -> Unit = { item ->
+        val targets = resolveActionTargets(item)
+        viewModel.setClipboardItems(ClipboardAction.COPY, targets)
+        if (isSelectionActive && selectedPaths.contains(item.path)) {
+            viewModel.clearSelection()
+        }
+    }
+    val handleCutToClipboard: (FileItem) -> Unit = { item ->
+        val targets = resolveActionTargets(item)
+        viewModel.setClipboardItems(ClipboardAction.CUT, targets)
+        if (isSelectionActive && selectedPaths.contains(item.path)) {
+            viewModel.clearSelection()
+        }
+    }
+    val handleCopyToFolder: (FileItem) -> Unit = { item ->
+        itemFolderPickerTarget = Pair(resolveActionTargets(item), false)
+    }
+    val handleMoveToFolder: (FileItem) -> Unit = { item ->
+        itemFolderPickerTarget = Pair(resolveActionTargets(item), true)
+    }
+    val handleDeleteItems: (FileItem) -> Unit = { item ->
+        deleteConfirmItems = resolveActionTargets(item)
+    }
+    val handleShareItems: (FileItem) -> Unit = { item ->
+        val targets = resolveActionTargets(item)
+        val shareableFiles = targets.filter { !it.isDirectory }.map { File(it.path) }
+        if (!FileUtils.shareFiles(context, shareableFiles)) {
+            Toast.makeText(context, "Không thể chia sẻ tệp đã chọn", Toast.LENGTH_SHORT).show()
+        }
+    }
 
     val safLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree()
@@ -194,6 +251,8 @@ fun FileExplorerScreen(
     BackHandler {
         if (drawerState.isOpen) {
             coroutineScope.launch { drawerState.close() }
+        } else if (isSelectionActive) {
+            viewModel.clearSelection()
         } else if (isSearching) {
             isSearching = false
             viewModel.setSearchQuery("")
@@ -235,6 +294,7 @@ fun FileExplorerScreen(
     }
 
     val activeDir = if (isDualPane && activePaneIndex == 1) secondaryDir else currentDir
+    val isCurrentDirStartupDefault = startInFilesByDefault && defaultStartupFolderPath == activeDir.absolutePath
     val activeDisplayedItems = remember(isDualPane, activePaneIndex, displayedItems, displayedSecondaryItems) {
         if (isDualPane && activePaneIndex == 1) displayedSecondaryItems else displayedItems
     }
@@ -364,17 +424,6 @@ fun FileExplorerScreen(
                 )
 
                 NavigationDrawerItem(
-                    icon = { Icon(Icons.Default.Splitscreen, null, tint = ElectricBlue) },
-                    label = { Text("Mở chia đôi màn hình (Dual Pane)", color = TextPrimary) },
-                    selected = false,
-                    onClick = {
-                        coroutineScope.launch { drawerState.close() }
-                        viewModel.navigateTo(ScreenDestination.DualPane)
-                    },
-                    modifier = Modifier.padding(horizontal = 12.dp)
-                )
-
-                NavigationDrawerItem(
                     icon = { Icon(Icons.Default.Wifi, null, tint = ColorSuccessGreen) },
                     label = { Text("Kết nối & Chia sẻ tệp Wi-Fi", color = TextPrimary) },
                     selected = false,
@@ -390,6 +439,189 @@ fun FileExplorerScreen(
         Scaffold(
             snackbarHost = { SnackbarHost(snackbarHostState) },
             topBar = {
+                if (isSelectionActive) {
+                    val allSelectedInDir = activeDisplayedItems.isNotEmpty() &&
+                        activeDisplayedItems.all { selectedPaths.contains(it.path) }
+                    TopAppBar(
+                        windowInsets = WindowInsets.statusBars,
+                        navigationIcon = {
+                            IconButton(
+                                onClick = { viewModel.clearSelection() },
+                                modifier = Modifier.testTag("selection_close_button")
+                            ) {
+                                Icon(Icons.Default.Close, contentDescription = "Đóng chọn nhiều", tint = TextPrimary)
+                            }
+                        },
+                        title = {
+                            Text(
+                                text = "Đã chọn ${selectedItems.size}",
+                                color = TextPrimary,
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Medium,
+                                fontSize = 18.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        },
+                        actions = {
+                            IconButton(
+                                onClick = {
+                                    if (selectedItems.isNotEmpty()) {
+                                        showBatchDeleteConfirm = true
+                                    }
+                                },
+                                enabled = selectedItems.isNotEmpty(),
+                                modifier = Modifier.testTag("selection_delete_button")
+                            ) {
+                                Icon(
+                                    Icons.Default.Delete,
+                                    contentDescription = "Xóa mục đã chọn",
+                                    tint = if (selectedItems.isNotEmpty()) TextPrimary else TextMuted
+                                )
+                            }
+                            Box {
+                                IconButton(
+                                    onClick = { showSelectionMoreMenu = true },
+                                    modifier = Modifier.testTag("selection_more_menu")
+                                ) {
+                                    Icon(Icons.Default.MoreVert, contentDescription = "Tùy chọn chọn nhiều", tint = TextPrimary)
+                                }
+                                DropdownMenu(
+                                    expanded = showSelectionMoreMenu,
+                                    onDismissRequest = { showSelectionMoreMenu = false },
+                                    modifier = Modifier.background(CharcoalSurfaceVariant)
+                                ) {
+                                    DropdownMenuItem(
+                                        text = { Text("Sắp xếp theo...", color = TextPrimary) },
+                                        leadingIcon = { Icon(Icons.AutoMirrored.Filled.Sort, null, tint = TextSecondary) },
+                                        onClick = {
+                                            showSelectionMoreMenu = false
+                                            showSortDialog = true
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Chọn tất cả", color = ElectricBlue, fontWeight = FontWeight.Medium) },
+                                        leadingIcon = { Icon(Icons.Default.SelectAll, null, tint = ElectricBlue) },
+                                        onClick = {
+                                            showSelectionMoreMenu = false
+                                            viewModel.selectAll(activeDisplayedItems)
+                                        }
+                                    )
+                                    if (allSelectedInDir) {
+                                        DropdownMenuItem(
+                                            text = { Text("Bỏ chọn tất cả", color = TextSecondary) },
+                                            leadingIcon = { Icon(Icons.Default.ClearAll, null, tint = TextSecondary) },
+                                            onClick = {
+                                                showSelectionMoreMenu = false
+                                                viewModel.clearSelection()
+                                            }
+                                        )
+                                    }
+                                    HorizontalDivider(color = DocumentsUIDivider)
+                                    DropdownMenuItem(
+                                        text = { Text("Sao chép (Copy)", color = CyanAccent) },
+                                        leadingIcon = { Icon(Icons.Default.ContentCopy, null, tint = CyanAccent) },
+                                        enabled = selectedItems.isNotEmpty(),
+                                        onClick = {
+                                            showSelectionMoreMenu = false
+                                            viewModel.setClipboard(ClipboardAction.COPY)
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Cắt (Di chuyển)", color = GoldAccent) },
+                                        leadingIcon = { Icon(Icons.Default.ContentCut, null, tint = GoldAccent) },
+                                        enabled = selectedItems.isNotEmpty(),
+                                        onClick = {
+                                            showSelectionMoreMenu = false
+                                            viewModel.setClipboard(ClipboardAction.CUT)
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Sao chép vào...", color = TextPrimary) },
+                                        leadingIcon = { Icon(Icons.Default.FileCopy, null, tint = ElectricBlue) },
+                                        enabled = selectedItems.isNotEmpty(),
+                                        onClick = {
+                                            showSelectionMoreMenu = false
+                                            batchFolderPickerAction = false
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Chuyển tới...", color = TextPrimary) },
+                                        leadingIcon = { Icon(Icons.AutoMirrored.Filled.DriveFileMove, null, tint = GoldAccent) },
+                                        enabled = selectedItems.isNotEmpty(),
+                                        onClick = {
+                                            showSelectionMoreMenu = false
+                                            batchFolderPickerAction = true
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Nén", color = ColorWarningAmber) },
+                                        leadingIcon = { Icon(Icons.Default.FolderZip, null, tint = ColorWarningAmber) },
+                                        enabled = selectedItems.isNotEmpty(),
+                                        onClick = {
+                                            showSelectionMoreMenu = false
+                                            val files = selectedItems.map { File(it.path) }
+                                            if (files.isNotEmpty()) {
+                                                compressInitialName = if (files.size == 1) {
+                                                    "${files.first().nameWithoutExtension.ifEmpty { files.first().name }}.zip"
+                                                } else {
+                                                    "${activeDir.name.ifEmpty { "archive" }}.zip"
+                                                }
+                                                compressInitialDir = activeDir
+                                                compressTargetFiles = files
+                                            }
+                                        }
+                                    )
+                                    val shareableSelectedFiles = selectedItemsList.filter { !it.isDirectory }.map { File(it.path) }
+                                    if (shareableSelectedFiles.isNotEmpty()) {
+                                        HorizontalDivider(color = DocumentsUIDivider)
+                                        DropdownMenuItem(
+                                            text = {
+                                                Text(
+                                                    text = if (shareableSelectedFiles.size > 1) "Chia sẻ (${shareableSelectedFiles.size} tệp)" else "Chia sẻ",
+                                                    color = TextPrimary
+                                                )
+                                            },
+                                            leadingIcon = { Icon(Icons.Default.Share, null, tint = CyanAccent) },
+                                            onClick = {
+                                                showSelectionMoreMenu = false
+                                                if (!FileUtils.shareFiles(context, shareableSelectedFiles)) {
+                                                    Toast.makeText(context, "Không thể chia sẻ tệp đã chọn", Toast.LENGTH_SHORT).show()
+                                                }
+                                            }
+                                        )
+                                    }
+                                    if (selectedItems.size == 1) {
+                                        val single = selectedItems.first()
+                                        if (shareableSelectedFiles.isEmpty()) {
+                                            HorizontalDivider(color = DocumentsUIDivider)
+                                        }
+                                        DropdownMenuItem(
+                                            text = { Text("Đổi tên", color = TextPrimary) },
+                                            leadingIcon = { Icon(Icons.Default.Edit, null, tint = TextPrimary) },
+                                            onClick = {
+                                                showSelectionMoreMenu = false
+                                                showRenameDialog = single
+                                                renameInput = single.name
+                                            }
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("Xem thông tin", color = TextPrimary) },
+                                            leadingIcon = { Icon(Icons.Default.Info, null, tint = TextPrimary) },
+                                            onClick = {
+                                                showSelectionMoreMenu = false
+                                                showInfoDialog = single
+                                                isCalculatingInfoHash = false
+                                                infoHashText = null
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                        },
+                        colors = TopAppBarDefaults.topAppBarColors(containerColor = CharcoalSurface)
+                    )
+                } else {
                 TopAppBar(
                     windowInsets = WindowInsets.statusBars,
                     navigationIcon = {
@@ -435,8 +667,9 @@ fun FileExplorerScreen(
                                     text = if (activeCategoryTitle != null) "Bộ lọc danh mục" else currentDir.absolutePath,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
-                                    color = CyanAccent,
-                                    fontSize = 11.sp
+                                    color = Color(0xFF64E9FF),
+                                    fontWeight = FontWeight.Medium,
+                                    fontSize = 11.5.sp
                                 )
                             }
                         }
@@ -500,6 +733,19 @@ fun FileExplorerScreen(
                                     HorizontalDivider(color = DocumentsUIDivider)
                                 }
                                 DropdownMenuItem(
+                                    text = { Text("Chọn tất cả (Chọn nhiều)", color = ElectricBlue, fontWeight = FontWeight.Medium) },
+                                    leadingIcon = { Icon(Icons.Default.SelectAll, null, tint = ElectricBlue) },
+                                    onClick = {
+                                        showMoreMenu = false
+                                        if (activeDisplayedItems.isNotEmpty()) {
+                                            viewModel.selectAll(activeDisplayedItems)
+                                        } else {
+                                            Toast.makeText(context, "Thư mục hiện tại trống", Toast.LENGTH_SHORT).show()
+                                        }
+                                    }
+                                )
+                                HorizontalDivider(color = DocumentsUIDivider)
+                                DropdownMenuItem(
                                     text = { Text("Tạo thư mục mới", color = TextPrimary) },
                                     leadingIcon = { Icon(Icons.Default.CreateNewFolder, null, tint = Color(0xFFFFB300)) },
                                     onClick = {
@@ -536,6 +782,30 @@ fun FileExplorerScreen(
                                 )
                                 HorizontalDivider(color = DocumentsUIDivider)
                                 DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = if (isCurrentDirStartupDefault) {
+                                                "Hủy mặc định khi mở ứng dụng"
+                                            } else {
+                                                "Đặt thư mục này làm mặc định khi mở ứng dụng"
+                                            },
+                                            color = if (isCurrentDirStartupDefault) ColorSuccessGreen else GoldAccent,
+                                            fontWeight = FontWeight.Medium
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = if (isCurrentDirStartupDefault) Icons.Default.BookmarkAdded else Icons.Default.BookmarkAdd,
+                                            contentDescription = null,
+                                            tint = if (isCurrentDirStartupDefault) ColorSuccessGreen else GoldAccent
+                                        )
+                                    },
+                                    onClick = {
+                                        showMoreMenu = false
+                                        viewModel.toggleDefaultStartupFolder(activeDir)
+                                    }
+                                )
+                                DropdownMenuItem(
                                     text = { Text("Mở cửa sổ mới (2 ứng dụng độc lập)", color = CyanAccent) },
                                     leadingIcon = { Icon(Icons.Default.Launch, null, tint = CyanAccent) },
                                     onClick = {
@@ -543,24 +813,6 @@ fun FileExplorerScreen(
                                         openNewAppWindow(context, currentDir.absolutePath)
                                     }
                                 )
-                                DropdownMenuItem(
-                                    text = { Text(if (isDualPane) "Tắt chia đôi màn hình" else "Chia đôi màn hình (Dual Pane)", color = ElectricBlue) },
-                                    leadingIcon = { Icon(Icons.Default.Splitscreen, null, tint = ElectricBlue) },
-                                    onClick = {
-                                        showMoreMenu = false
-                                        viewModel.toggleDualPane()
-                                    }
-                                )
-                                if (isDualPane) {
-                                    DropdownMenuItem(
-                                        text = { Text("Đổi chiều chia đôi (Dọc / Ngang)", color = TextPrimary) },
-                                        leadingIcon = { Icon(Icons.Default.ScreenRotation, null, tint = TextPrimary) },
-                                        onClick = {
-                                            showMoreMenu = false
-                                            viewModel.toggleDualPaneSplit()
-                                        }
-                                    )
-                                }
                                 HorizontalDivider(color = DocumentsUIDivider)
                                 DropdownMenuItem(
                                     text = { Text("Làm mới danh sách", color = TextPrimary) },
@@ -592,8 +844,10 @@ fun FileExplorerScreen(
                     },
                     colors = TopAppBarDefaults.topAppBarColors(containerColor = DocumentsUIDarkBg)
                 )
+                }
             },
             floatingActionButton = {
+                if (!isSelectionActive) {
                 Column(
                     horizontalAlignment = Alignment.End,
                     verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -664,6 +918,7 @@ fun FileExplorerScreen(
                         )
                     }
                 }
+                }
             },
             containerColor = DocumentsUIDarkBg,
             contentWindowInsets = WindowInsets.navigationBars
@@ -732,12 +987,63 @@ fun FileExplorerScreen(
                     }
                 }
 
-                // Breadcrumb Path Bar (if in subfolder)
+                // Bright Breadcrumb Path Bar + Set as Default Startup Folder toggle
                 if (activeCategoryTitle == null) {
-                    PathBreadcrumbsBar(
-                        currentDir = currentDir,
-                        onNavigateTo = { viewModel.enterDirectory(it) }
-                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        PathBreadcrumbsBar(
+                            currentDir = currentDir,
+                            onNavigateTo = { viewModel.enterDirectory(it) },
+                            modifier = Modifier.weight(1f)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Surface(
+                            color = if (isCurrentDirStartupDefault) {
+                                ColorSuccessGreen.copy(alpha = 0.16f)
+                            } else {
+                                Color(0xFF0E223D)
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(
+                                width = 1.dp,
+                                color = if (isCurrentDirStartupDefault) {
+                                    ColorSuccessGreen.copy(alpha = 0.7f)
+                                } else {
+                                    Color(0xFF64E9FF).copy(alpha = 0.55f)
+                                }
+                            ),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .wrapContentWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { viewModel.toggleDefaultStartupFolder(activeDir) }
+                                .testTag("set_default_startup_folder_button")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (isCurrentDirStartupDefault) Icons.Default.BookmarkAdded else Icons.Default.BookmarkAdd,
+                                    contentDescription = if (isCurrentDirStartupDefault) "Đang mở mặc định khi khởi động" else "Đặt làm mặc định khi mở ứng dụng",
+                                    tint = if (isCurrentDirStartupDefault) ColorSuccessGreen else Color(0xFFFFDF6B),
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Text(
+                                    text = if (isCurrentDirStartupDefault) "Mặc định" else "Đặt mặc định",
+                                    color = if (isCurrentDirStartupDefault) ColorSuccessGreen else Color(0xFFF3F8FF),
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
                 }
 
                 // 4. Main Body: Single Pane or Dual-Pane Split Screen
@@ -761,19 +1067,24 @@ fun FileExplorerScreen(
                                         items = displayedItems,
                                         isLoading = isLoading,
                                         isGridView = isGridView,
+                                        isSelectionActive = isSelectionActive,
+                                        selectedItemsList = selectedItemsList,
+                                        selectedPaths = selectedPaths,
+                                        onToggleSelect = toggleItemSelection,
                                         clipboard = clipboard,
                                         onEnterDir = { viewModel.enterDirectory(it) },
                                         onOpenFile = { viewModel.openFile(it) },
                                         onFocus = { viewModel.setActivePane(0) },
                                         onTransferToOtherPane = { item, isMove ->
-                                            viewModel.transferFileBetweenPanes(item, secondaryDir, isMove)
+                                            viewModel.transferFilesBetweenPanes(resolveActionTargets(item), secondaryDir, isMove)
                                         },
                                         otherPaneDirName = secondaryDir.name.ifEmpty { "Cửa sổ 2" },
-                                        onCopyToClipboard = { item -> viewModel.setClipboardItems(ClipboardAction.COPY, listOf(item)) },
-                                        onCutToClipboard = { item -> viewModel.setClipboardItems(ClipboardAction.CUT, listOf(item)) },
+                                        onCopyToClipboard = handleCopyToClipboard,
+                                        onCutToClipboard = handleCutToClipboard,
                                         onPasteClipboard = { targetDir -> viewModel.pasteClipboard(targetDir) },
-                                        onCopyToFolder = { item -> itemFolderPickerTarget = Pair(item, false) },
-                                        onMoveToFolder = { item -> itemFolderPickerTarget = Pair(item, true) },
+                                        onCopyToFolder = handleCopyToFolder,
+                                        onMoveToFolder = handleMoveToFolder,
+                                        onShare = handleShareItems,
                                         onToggleFavorite = { item -> viewModel.toggleFavorite(item) },
                                         onShowInfo = { item ->
                                             showInfoDialog = item
@@ -784,12 +1095,17 @@ fun FileExplorerScreen(
                                             showRenameDialog = item
                                             renameInput = item.name
                                         },
-                                        onDelete = { item -> deleteConfirmItem = item },
+                                        onDelete = handleDeleteItems,
                                         onCompress = { item ->
-                                            val f = File(item.path)
-                                            compressInitialName = "${f.nameWithoutExtension.ifEmpty { f.name }}.zip"
-                                            compressInitialDir = f.parentFile ?: currentDir
-                                            compressTargetFiles = listOf(f)
+                                            val targets = resolveActionTargets(item)
+                                            val files = targets.map { File(it.path) }
+                                            compressInitialName = if (files.size == 1) {
+                                                "${files.first().nameWithoutExtension.ifEmpty { files.first().name }}.zip"
+                                            } else {
+                                                "${currentDir.name.ifEmpty { "archive" }}.zip"
+                                            }
+                                            compressInitialDir = File(item.path).parentFile ?: currentDir
+                                            compressTargetFiles = files
                                         },
                                         onExtractHere = { item ->
                                             val arc = File(item.path)
@@ -829,19 +1145,24 @@ fun FileExplorerScreen(
                                         items = displayedSecondaryItems,
                                         isLoading = secondaryLoading,
                                         isGridView = isGridView,
+                                        isSelectionActive = isSelectionActive,
+                                        selectedItemsList = selectedItemsList,
+                                        selectedPaths = selectedPaths,
+                                        onToggleSelect = toggleItemSelection,
                                         clipboard = clipboard,
                                         onEnterDir = { viewModel.enterSecondaryDirectory(it) },
                                         onOpenFile = { viewModel.openFile(it) },
                                         onFocus = { viewModel.setActivePane(1) },
                                         onTransferToOtherPane = { item, isMove ->
-                                            viewModel.transferFileBetweenPanes(item, currentDir, isMove)
+                                            viewModel.transferFilesBetweenPanes(resolveActionTargets(item), currentDir, isMove)
                                         },
                                         otherPaneDirName = currentDir.name.ifEmpty { "Cửa sổ 1" },
-                                        onCopyToClipboard = { item -> viewModel.setClipboardItems(ClipboardAction.COPY, listOf(item)) },
-                                        onCutToClipboard = { item -> viewModel.setClipboardItems(ClipboardAction.CUT, listOf(item)) },
+                                        onCopyToClipboard = handleCopyToClipboard,
+                                        onCutToClipboard = handleCutToClipboard,
                                         onPasteClipboard = { targetDir -> viewModel.pasteClipboard(targetDir) },
-                                        onCopyToFolder = { item -> itemFolderPickerTarget = Pair(item, false) },
-                                        onMoveToFolder = { item -> itemFolderPickerTarget = Pair(item, true) },
+                                        onCopyToFolder = handleCopyToFolder,
+                                        onMoveToFolder = handleMoveToFolder,
+                                        onShare = handleShareItems,
                                         onToggleFavorite = { item -> viewModel.toggleFavorite(item) },
                                         onShowInfo = { item ->
                                             showInfoDialog = item
@@ -852,12 +1173,17 @@ fun FileExplorerScreen(
                                             showRenameDialog = item
                                             renameInput = item.name
                                         },
-                                        onDelete = { item -> deleteConfirmItem = item },
+                                        onDelete = handleDeleteItems,
                                         onCompress = { item ->
-                                            val f = File(item.path)
-                                            compressInitialName = "${f.nameWithoutExtension.ifEmpty { f.name }}.zip"
-                                            compressInitialDir = f.parentFile ?: secondaryDir
-                                            compressTargetFiles = listOf(f)
+                                            val targets = resolveActionTargets(item)
+                                            val files = targets.map { File(it.path) }
+                                            compressInitialName = if (files.size == 1) {
+                                                "${files.first().nameWithoutExtension.ifEmpty { files.first().name }}.zip"
+                                            } else {
+                                                "${secondaryDir.name.ifEmpty { "archive" }}.zip"
+                                            }
+                                            compressInitialDir = File(item.path).parentFile ?: secondaryDir
+                                            compressTargetFiles = files
                                         },
                                         onExtractHere = { item ->
                                             val arc = File(item.path)
@@ -897,19 +1223,24 @@ fun FileExplorerScreen(
                                         items = displayedItems,
                                         isLoading = isLoading,
                                         isGridView = isGridView,
+                                        isSelectionActive = isSelectionActive,
+                                        selectedItemsList = selectedItemsList,
+                                        selectedPaths = selectedPaths,
+                                        onToggleSelect = toggleItemSelection,
                                         clipboard = clipboard,
                                         onEnterDir = { viewModel.enterDirectory(it) },
                                         onOpenFile = { viewModel.openFile(it) },
                                         onFocus = { viewModel.setActivePane(0) },
                                         onTransferToOtherPane = { item, isMove ->
-                                            viewModel.transferFileBetweenPanes(item, secondaryDir, isMove)
+                                            viewModel.transferFilesBetweenPanes(resolveActionTargets(item), secondaryDir, isMove)
                                         },
                                         otherPaneDirName = secondaryDir.name.ifEmpty { "Cửa sổ 2" },
-                                        onCopyToClipboard = { item -> viewModel.setClipboardItems(ClipboardAction.COPY, listOf(item)) },
-                                        onCutToClipboard = { item -> viewModel.setClipboardItems(ClipboardAction.CUT, listOf(item)) },
+                                        onCopyToClipboard = handleCopyToClipboard,
+                                        onCutToClipboard = handleCutToClipboard,
                                         onPasteClipboard = { targetDir -> viewModel.pasteClipboard(targetDir) },
-                                        onCopyToFolder = { item -> itemFolderPickerTarget = Pair(item, false) },
-                                        onMoveToFolder = { item -> itemFolderPickerTarget = Pair(item, true) },
+                                        onCopyToFolder = handleCopyToFolder,
+                                        onMoveToFolder = handleMoveToFolder,
+                                        onShare = handleShareItems,
                                         onToggleFavorite = { item -> viewModel.toggleFavorite(item) },
                                         onShowInfo = { item ->
                                             showInfoDialog = item
@@ -920,12 +1251,17 @@ fun FileExplorerScreen(
                                             showRenameDialog = item
                                             renameInput = item.name
                                         },
-                                        onDelete = { item -> deleteConfirmItem = item },
+                                        onDelete = handleDeleteItems,
                                         onCompress = { item ->
-                                            val f = File(item.path)
-                                            compressInitialName = "${f.nameWithoutExtension.ifEmpty { f.name }}.zip"
-                                            compressInitialDir = f.parentFile ?: currentDir
-                                            compressTargetFiles = listOf(f)
+                                            val targets = resolveActionTargets(item)
+                                            val files = targets.map { File(it.path) }
+                                            compressInitialName = if (files.size == 1) {
+                                                "${files.first().nameWithoutExtension.ifEmpty { files.first().name }}.zip"
+                                            } else {
+                                                "${currentDir.name.ifEmpty { "archive" }}.zip"
+                                            }
+                                            compressInitialDir = File(item.path).parentFile ?: currentDir
+                                            compressTargetFiles = files
                                         },
                                         onExtractHere = { item ->
                                             val arc = File(item.path)
@@ -965,19 +1301,24 @@ fun FileExplorerScreen(
                                         items = displayedSecondaryItems,
                                         isLoading = secondaryLoading,
                                         isGridView = isGridView,
+                                        isSelectionActive = isSelectionActive,
+                                        selectedItemsList = selectedItemsList,
+                                        selectedPaths = selectedPaths,
+                                        onToggleSelect = toggleItemSelection,
                                         clipboard = clipboard,
                                         onEnterDir = { viewModel.enterSecondaryDirectory(it) },
                                         onOpenFile = { viewModel.openFile(it) },
                                         onFocus = { viewModel.setActivePane(1) },
                                         onTransferToOtherPane = { item, isMove ->
-                                            viewModel.transferFileBetweenPanes(item, currentDir, isMove)
+                                            viewModel.transferFilesBetweenPanes(resolveActionTargets(item), currentDir, isMove)
                                         },
                                         otherPaneDirName = currentDir.name.ifEmpty { "Cửa sổ 1" },
-                                        onCopyToClipboard = { item -> viewModel.setClipboardItems(ClipboardAction.COPY, listOf(item)) },
-                                        onCutToClipboard = { item -> viewModel.setClipboardItems(ClipboardAction.CUT, listOf(item)) },
+                                        onCopyToClipboard = handleCopyToClipboard,
+                                        onCutToClipboard = handleCutToClipboard,
                                         onPasteClipboard = { targetDir -> viewModel.pasteClipboard(targetDir) },
-                                        onCopyToFolder = { item -> itemFolderPickerTarget = Pair(item, false) },
-                                        onMoveToFolder = { item -> itemFolderPickerTarget = Pair(item, true) },
+                                        onCopyToFolder = handleCopyToFolder,
+                                        onMoveToFolder = handleMoveToFolder,
+                                        onShare = handleShareItems,
                                         onToggleFavorite = { item -> viewModel.toggleFavorite(item) },
                                         onShowInfo = { item ->
                                             showInfoDialog = item
@@ -988,12 +1329,17 @@ fun FileExplorerScreen(
                                             showRenameDialog = item
                                             renameInput = item.name
                                         },
-                                        onDelete = { item -> deleteConfirmItem = item },
+                                        onDelete = handleDeleteItems,
                                         onCompress = { item ->
-                                            val f = File(item.path)
-                                            compressInitialName = "${f.nameWithoutExtension.ifEmpty { f.name }}.zip"
-                                            compressInitialDir = f.parentFile ?: secondaryDir
-                                            compressTargetFiles = listOf(f)
+                                            val targets = resolveActionTargets(item)
+                                            val files = targets.map { File(it.path) }
+                                            compressInitialName = if (files.size == 1) {
+                                                "${files.first().nameWithoutExtension.ifEmpty { files.first().name }}.zip"
+                                            } else {
+                                                "${secondaryDir.name.ifEmpty { "archive" }}.zip"
+                                            }
+                                            compressInitialDir = File(item.path).parentFile ?: secondaryDir
+                                            compressTargetFiles = files
                                         },
                                         onExtractHere = { item ->
                                             val arc = File(item.path)
@@ -1025,17 +1371,22 @@ fun FileExplorerScreen(
                             items = displayedItems,
                             isLoading = isLoading,
                             isGridView = isGridView,
+                            isSelectionActive = isSelectionActive,
+                            selectedItemsList = selectedItemsList,
+                            selectedPaths = selectedPaths,
+                            onToggleSelect = toggleItemSelection,
                             clipboard = clipboard,
                             onEnterDir = { viewModel.enterDirectory(it) },
                             onOpenFile = { viewModel.openFile(it) },
                             onFocus = { },
                             onTransferToOtherPane = { _, _ -> },
                             otherPaneDirName = "",
-                            onCopyToClipboard = { item -> viewModel.setClipboardItems(ClipboardAction.COPY, listOf(item)) },
-                            onCutToClipboard = { item -> viewModel.setClipboardItems(ClipboardAction.CUT, listOf(item)) },
+                            onCopyToClipboard = handleCopyToClipboard,
+                            onCutToClipboard = handleCutToClipboard,
                             onPasteClipboard = { targetDir -> viewModel.pasteClipboard(targetDir) },
-                            onCopyToFolder = { item -> itemFolderPickerTarget = Pair(item, false) },
-                            onMoveToFolder = { item -> itemFolderPickerTarget = Pair(item, true) },
+                            onCopyToFolder = handleCopyToFolder,
+                            onMoveToFolder = handleMoveToFolder,
+                            onShare = handleShareItems,
                             onToggleFavorite = { item -> viewModel.toggleFavorite(item) },
                             onShowInfo = { item ->
                                 showInfoDialog = item
@@ -1046,12 +1397,17 @@ fun FileExplorerScreen(
                                 showRenameDialog = item
                                 renameInput = item.name
                             },
-                            onDelete = { item -> deleteConfirmItem = item },
+                            onDelete = handleDeleteItems,
                             onCompress = { item ->
-                                val f = File(item.path)
-                                compressInitialName = "${f.nameWithoutExtension.ifEmpty { f.name }}.zip"
-                                compressInitialDir = f.parentFile ?: currentDir
-                                compressTargetFiles = listOf(f)
+                                val targets = resolveActionTargets(item)
+                                val files = targets.map { File(it.path) }
+                                compressInitialName = if (files.size == 1) {
+                                    "${files.first().nameWithoutExtension.ifEmpty { files.first().name }}.zip"
+                                } else {
+                                    "${currentDir.name.ifEmpty { "archive" }}.zip"
+                                }
+                                compressInitialDir = File(item.path).parentFile ?: currentDir
+                                compressTargetFiles = files
                             },
                             onExtractHere = { item ->
                                 val arc = File(item.path)
@@ -1385,6 +1741,7 @@ fun FileExplorerScreen(
                         if (renameInput.isNotBlank()) {
                             viewModel.renameFile(item, renameInput.trim())
                             showRenameDialog = null
+                            if (isSelectionActive) viewModel.clearSelection()
                         }
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue)
@@ -1401,22 +1758,26 @@ fun FileExplorerScreen(
         )
     }
 
-    // 6. Single-item Delete Confirm Dialog
-    deleteConfirmItem?.let { item ->
+    // 6. Single or multi-item Delete Confirm Dialog triggered from item 3-dot menu
+    deleteConfirmItems?.let { itemsToDelete ->
         AlertDialog(
-            onDismissRequest = { deleteConfirmItem = null },
+            onDismissRequest = { deleteConfirmItems = null },
             title = { Text("Xác nhận xóa", color = ColorErrorRed) },
             text = {
                 Text(
-                    text = "Bạn có chắc chắn muốn xóa vĩnh viễn \"${item.name}\"?",
+                    text = if (itemsToDelete.size == 1) {
+                        "Bạn có chắc chắn muốn xóa vĩnh viễn \"${itemsToDelete.first().name}\"?"
+                    } else {
+                        "Bạn có chắc chắn muốn xóa vĩnh viễn ${itemsToDelete.size} mục đã chọn?"
+                    },
                     color = TextPrimary
                 )
             },
             confirmButton = {
                 Button(
                     onClick = {
-                        viewModel.deleteSingleFile(item)
-                        deleteConfirmItem = null
+                        viewModel.deleteItems(itemsToDelete)
+                        deleteConfirmItems = null
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = ColorErrorRed)
                 ) {
@@ -1424,7 +1785,38 @@ fun FileExplorerScreen(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { deleteConfirmItem = null }) {
+                TextButton(onClick = { deleteConfirmItems = null }) {
+                    Text("Hủy", color = TextMuted)
+                }
+            },
+            containerColor = CharcoalSurfaceVariant
+        )
+    }
+
+    // 6b. Multi-select Delete Confirm Dialog
+    if (showBatchDeleteConfirm) {
+        AlertDialog(
+            onDismissRequest = { showBatchDeleteConfirm = false },
+            title = { Text("Xác nhận xóa", color = ColorErrorRed) },
+            text = {
+                Text(
+                    text = "Bạn có chắc chắn muốn xóa vĩnh viễn ${selectedItems.size} mục đã chọn?",
+                    color = TextPrimary
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showBatchDeleteConfirm = false
+                        viewModel.deleteSelectedItems()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = ColorErrorRed)
+                ) {
+                    Text("Xóa vĩnh viễn")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showBatchDeleteConfirm = false }) {
                     Text("Hủy", color = TextMuted)
                 }
             },
@@ -1445,6 +1837,7 @@ fun FileExplorerScreen(
             onConfirmCompress = { config ->
                 compressTargetFiles = null
                 viewModel.createArchiveFromFiles(filesToCompress, config)
+                if (isSelectionActive) viewModel.clearSelection()
             },
             onSwitchToExtractOtherFolder = if (firstArchive != null) {
                 { extractFolderPickerTarget = firstArchive }
@@ -1564,8 +1957,11 @@ fun FileExplorerScreen(
         )
     }
 
-    // 9. Cross-window Drag & Drop Confirmation Dialog (Copy / Cut / Cancel)
+    // 9. Cross-window Drag & Drop Confirmation Dialog (Cut / Copy / Compress / Extract / Cancel)
     pendingCrossWindowDrop?.let { (droppedFiles, targetDir) ->
+        val archiveFiles = remember(droppedFiles) {
+            droppedFiles.filter { isSupportedArchiveFile(it) }
+        }
         AlertDialog(
             onDismissRequest = { pendingCrossWindowDrop = null },
             title = {
@@ -1609,92 +2005,163 @@ fun FileExplorerScreen(
                         fontSize = 12.sp
                     )
                     Text(
-                        text = "Chọn hành động Sao chép (Copy) hoặc Cắt (Di chuyển) xuống thư mục đích:",
+                        text = "Chọn thao tác thực hiện vào vị trí đã thả:",
                         color = TextPrimary,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Medium
                     )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = {
+                                val paths = droppedFiles.map { it.absolutePath }
+                                pendingCrossWindowDrop = null
+                                viewModel.transferExternalPaths(
+                                    sourcePaths = paths,
+                                    targetDir = targetDir,
+                                    isMove = true,
+                                    targetWindowId = windowInstanceId
+                                )
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = GoldAccent, contentColor = Color.Black),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("dnd_confirm_cut_button")
+                        ) {
+                            Icon(Icons.Default.ContentCut, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Cắt", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                        }
+                        Button(
+                            onClick = {
+                                val paths = droppedFiles.map { it.absolutePath }
+                                pendingCrossWindowDrop = null
+                                viewModel.transferExternalPaths(
+                                    sourcePaths = paths,
+                                    targetDir = targetDir,
+                                    isMove = false,
+                                    targetWindowId = windowInstanceId
+                                )
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("dnd_confirm_copy_button")
+                        ) {
+                            Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Sao chép", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = {
+                                pendingCrossWindowDrop = null
+                                compressInitialName = if (droppedFiles.size == 1) {
+                                    "${droppedFiles.first().nameWithoutExtension.ifEmpty { droppedFiles.first().name }}.zip"
+                                } else {
+                                    "${targetDir.name.ifEmpty { "archive" }}.zip"
+                                }
+                                compressInitialDir = targetDir
+                                compressTargetFiles = droppedFiles
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = ColorWarningAmber, contentColor = Color.Black),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("dnd_confirm_compress_button")
+                        ) {
+                            Icon(Icons.Default.FolderZip, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Nén", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                        }
+                        Button(
+                            onClick = {
+                                pendingCrossWindowDrop = null
+                                viewModel.extractArchivesToDirectory(archiveFiles, targetDir) { encryptedArchive ->
+                                    extractPasswordInput = ""
+                                    extractPasswordPrompt = Pair(encryptedArchive, targetDir)
+                                }
+                            },
+                            enabled = archiveFiles.isNotEmpty(),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = ColorSuccessGreen,
+                                disabledContainerColor = CharcoalSurfaceHighlight,
+                                disabledContentColor = TextMuted
+                            ),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("dnd_confirm_extract_button")
+                        ) {
+                            Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Giải nén", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                        }
+                    }
                 }
             },
-            confirmButton = {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    OutlinedButton(
-                        onClick = { pendingCrossWindowDrop = null },
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, CharcoalSurfaceHighlight),
-                        modifier = Modifier.heightIn(min = 48.dp)
-                    ) {
-                        Text("Hủy", color = TextMuted, fontSize = 12.5.sp)
-                    }
-                    Button(
-                        onClick = {
-                            val paths = droppedFiles.map { it.absolutePath }
-                            pendingCrossWindowDrop = null
-                            viewModel.transferExternalPaths(
-                                sourcePaths = paths,
-                                targetDir = targetDir,
-                                isMove = false,
-                                targetWindowId = windowInstanceId
-                            )
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = ElectricBlue),
-                        shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 48.dp)
-                            .testTag("dnd_confirm_copy_button")
-                    ) {
-                        Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Copy", fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
-                    }
-                    Button(
-                        onClick = {
-                            val paths = droppedFiles.map { it.absolutePath }
-                            pendingCrossWindowDrop = null
-                            viewModel.transferExternalPaths(
-                                sourcePaths = paths,
-                                targetDir = targetDir,
-                                isMove = true,
-                                targetWindowId = windowInstanceId
-                            )
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = GoldAccent, contentColor = Color.Black),
-                        shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier
-                            .weight(1f)
-                            .heightIn(min = 48.dp)
-                            .testTag("dnd_confirm_cut_button")
-                    ) {
-                        Icon(Icons.Default.ContentCut, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Cắt", fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
-                    }
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { pendingCrossWindowDrop = null }) {
+                    Text("Hủy", color = TextMuted)
                 }
             },
             containerColor = CharcoalSurfaceVariant
         )
     }
 
-    // 10. Single-item Move / Copy Destination Folder Picker Dialog
-    itemFolderPickerTarget?.let { (item, isMoveAction) ->
+    // 10. Item/Selection Move / Copy Destination Folder Picker Dialog
+    itemFolderPickerTarget?.let { (items, isMoveAction) ->
+        val first = items.firstOrNull()
         FolderPickerDialog(
-            title = if (isMoveAction) {
-                "Di chuyển \"${item.name}\" đến..."
+            title = if (items.size == 1 && first != null) {
+                if (isMoveAction) "Di chuyển \"${first.name}\" đến..." else "Sao chép \"${first.name}\" đến..."
             } else {
-                "Sao chép \"${item.name}\" đến..."
+                if (isMoveAction) "Di chuyển ${items.size} mục đến..." else "Sao chép ${items.size} mục đến..."
             },
-            initialDir = File(item.path).parentFile ?: currentDir,
+            initialDir = first?.let { File(it.path).parentFile } ?: activeDir,
             onDismiss = { itemFolderPickerTarget = null },
             onFolderSelected = { targetDir ->
                 itemFolderPickerTarget = null
-                viewModel.moveOrCopySingleItem(
-                    item = item,
+                viewModel.moveOrCopyItems(
+                    items = items,
                     targetDir = targetDir,
-                    isMove = isMoveAction
+                    isMove = isMoveAction,
+                    windowInstanceId = windowInstanceId
+                )
+            }
+        )
+    }
+
+    // 11. Batch Move / Copy Destination Folder Picker Dialog
+    batchFolderPickerAction?.let { isMoveAction ->
+        FolderPickerDialog(
+            title = if (isMoveAction) {
+                "Chuyển ${selectedItems.size} mục tới..."
+            } else {
+                "Sao chép ${selectedItems.size} mục vào..."
+            },
+            initialDir = activeDir,
+            onDismiss = { batchFolderPickerAction = null },
+            onFolderSelected = { targetDir ->
+                batchFolderPickerAction = null
+                viewModel.batchMoveOrCopySelected(
+                    targetDir = targetDir,
+                    isMove = isMoveAction,
+                    windowInstanceId = windowInstanceId
                 )
             }
         )
@@ -1838,7 +2305,8 @@ private fun SubheaderRow(
 @Composable
 private fun PathBreadcrumbsBar(
     currentDir: File,
-    onNavigateTo: (File) -> Unit
+    onNavigateTo: (File) -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val rootPath = android.os.Environment.getExternalStorageDirectory().absolutePath
     val segments = remember(currentDir) {
@@ -1852,12 +2320,11 @@ private fun PathBreadcrumbsBar(
         list
     }
 
-    if (segments.size > 1) {
+    if (segments.isNotEmpty()) {
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
+            modifier = modifier
                 .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 12.dp, vertical = 2.dp),
+                .padding(horizontal = 2.dp, vertical = 2.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             segments.forEachIndexed { index, seg ->
@@ -1865,22 +2332,23 @@ private fun PathBreadcrumbsBar(
                 val isLast = index == segments.size - 1
                 Text(
                     text = name,
-                    color = if (isLast) TextPrimary else ElectricBlue,
+                    color = if (isLast) Color(0xFFFFDF6B) else Color(0xFF64E9FF),
                     style = MaterialTheme.typography.labelSmall,
-                    fontSize = 12.sp,
-                    fontWeight = if (isLast) FontWeight.Bold else FontWeight.Normal,
+                    fontSize = 13.sp,
+                    fontWeight = if (isLast) FontWeight.Bold else FontWeight.SemiBold,
                     modifier = Modifier
-                        .clip(RoundedCornerShape(4.dp))
+                        .clip(RoundedCornerShape(6.dp))
                         .clickable { onNavigateTo(seg) }
-                        .padding(horizontal = 4.dp, vertical = 4.dp)
+                        .padding(horizontal = 5.dp, vertical = 6.dp)
                 )
                 if (!isLast) {
                     Text(
                         text = "/",
-                        color = TextMuted,
+                        color = Color(0xFFDCE8FF),
                         style = MaterialTheme.typography.labelSmall,
-                        fontSize = 11.sp,
-                        modifier = Modifier.padding(horizontal = 2.dp)
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.padding(horizontal = 1.dp)
                     )
                 }
             }
@@ -1888,43 +2356,18 @@ private fun PathBreadcrumbsBar(
     }
 }
 
+private fun isSupportedArchiveFile(file: File): Boolean {
+    if (file.isDirectory) return false
+    val name = file.name.lowercase(java.util.Locale.ROOT)
+    return name.endsWith(".zip") || name.endsWith(".7z") || name.endsWith(".tar") ||
+        name.endsWith(".gz") || name.endsWith(".bz2") || name.endsWith(".xz") ||
+        name.endsWith(".tgz") || name.endsWith(".tbz2") || name.endsWith(".txz") ||
+        name.endsWith(".lz4") || name.endsWith(".zst") || name.endsWith(".zstd") ||
+        name.endsWith(".obb") || name.endsWith(".jar")
+}
+
 private fun File.canonicalPathOrAbs(): String =
     runCatching { canonicalPath }.getOrDefault(absolutePath)
-
-@OptIn(ExperimentalFoundationApi::class)
-private suspend fun androidx.compose.foundation.draganddrop.DragAndDropSourceScope.detectPickUpOrDragGesture(
-    onBuildTransferData: () -> DragAndDropTransferData?
-) {
-    awaitEachGesture {
-        val down = awaitFirstDown(requireUnconsumed = false)
-        val touchSlop = viewConfiguration.touchSlop
-        var started = false
-
-        withTimeoutOrNull(220L) {
-            while (true) {
-                val event = awaitPointerEvent(PointerEventPass.Initial)
-                val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                if (change.changedToUpIgnoreConsumed()) {
-                    return@withTimeoutOrNull
-                }
-                val distance = (change.position - down.position).getDistance()
-                if (distance > touchSlop) {
-                    started = true
-                    onBuildTransferData()?.let { startTransfer(it) }
-                    return@withTimeoutOrNull
-                }
-            }
-        }
-
-        if (!started) {
-            val currentEvent = currentEvent
-            val stillDown = currentEvent.changes.any { it.id == down.id && it.pressed }
-            if (stillDown) {
-                onBuildTransferData()?.let { startTransfer(it) }
-            }
-        }
-    }
-}
 
 /**
  * 4. Content pane (List / Grid) with DocumentsUI clean divider style + Cross-window Drop Zone
@@ -1937,6 +2380,10 @@ private fun PaneContent(
     items: List<FileItem>,
     isLoading: Boolean,
     isGridView: Boolean,
+    isSelectionActive: Boolean,
+    selectedItemsList: List<FileItem>,
+    selectedPaths: Set<String>,
+    onToggleSelect: (FileItem) -> Unit,
     clipboard: ClipboardState?,
     onEnterDir: (File) -> Unit,
     onOpenFile: (FileItem) -> Unit,
@@ -1948,6 +2395,7 @@ private fun PaneContent(
     onPasteClipboard: (File) -> Unit,
     onCopyToFolder: (FileItem) -> Unit,
     onMoveToFolder: (FileItem) -> Unit,
+    onShare: (FileItem) -> Unit,
     onToggleFavorite: (FileItem) -> Unit,
     onShowInfo: (FileItem) -> Unit,
     onRename: (FileItem) -> Unit,
@@ -2040,7 +2488,7 @@ private fun PaneContent(
                     )
                     Spacer(modifier = Modifier.height(10.dp))
                     Text(
-                        text = if (isPaneDragOver) "Thả vào đây để Copy hoặc Cắt" else "Thư mục trống",
+                        text = if (isPaneDragOver) "Thả vào đây để chọn Cắt / Sao chép / Nén / Giải nén" else "Thư mục trống",
                         color = if (isPaneDragOver) CyanAccent else TextMuted,
                         style = MaterialTheme.typography.bodyMedium,
                         fontWeight = if (isPaneDragOver) FontWeight.Bold else FontWeight.Normal
@@ -2058,8 +2506,11 @@ private fun PaneContent(
                     .clickable { onFocus() }
             ) {
                 items(items, key = { "${paneIndex}_${it.path}" }) { item ->
+                    val isSelected = selectedPaths.contains(item.path)
                     GridFileCard(
                         item = item,
+                        isSelected = isSelected,
+                        selectedItemsList = selectedItemsList,
                         currentDir = dir,
                         clipboard = clipboard,
                         windowInstanceId = windowInstanceId,
@@ -2074,8 +2525,17 @@ private fun PaneContent(
                         },
                         onClick = {
                             onFocus()
-                            if (item.isDirectory) onEnterDir(File(item.path))
-                            else onOpenFile(item)
+                            if (isSelectionActive) {
+                                onToggleSelect(item)
+                            } else if (item.isDirectory) {
+                                onEnterDir(File(item.path))
+                            } else {
+                                onOpenFile(item)
+                            }
+                        },
+                        onLongClickSelect = {
+                            onFocus()
+                            onToggleSelect(item)
                         },
                         onOpenFileOrInspector = { onOpenFile(item) },
                         onTransferToOtherPane = if (otherPaneDirName.isNotEmpty()) {
@@ -2087,6 +2547,7 @@ private fun PaneContent(
                         onPasteClipboard = { targetDir -> onPasteClipboard(targetDir) },
                         onCopyToFolder = { onCopyToFolder(item) },
                         onMoveToFolder = { onMoveToFolder(item) },
+                        onShare = { onShare(item) },
                         onToggleFavorite = { onToggleFavorite(item) },
                         onOpenWith = { FileUtils.openWithExternalApp(context, File(item.path)) },
                         onShowInfo = { onShowInfo(item) },
@@ -2107,8 +2568,11 @@ private fun PaneContent(
                     .clickable { onFocus() }
             ) {
                 items(items, key = { "${paneIndex}_${it.path}" }) { item ->
+                    val isSelected = selectedPaths.contains(item.path)
                     DocumentsUIListItem(
                         item = item,
+                        isSelected = isSelected,
+                        selectedItemsList = selectedItemsList,
                         currentDir = dir,
                         clipboard = clipboard,
                         windowInstanceId = windowInstanceId,
@@ -2123,8 +2587,17 @@ private fun PaneContent(
                         },
                         onClick = {
                             onFocus()
-                            if (item.isDirectory) onEnterDir(File(item.path))
-                            else onOpenFile(item)
+                            if (isSelectionActive) {
+                                onToggleSelect(item)
+                            } else if (item.isDirectory) {
+                                onEnterDir(File(item.path))
+                            } else {
+                                onOpenFile(item)
+                            }
+                        },
+                        onLongClickSelect = {
+                            onFocus()
+                            onToggleSelect(item)
                         },
                         onOpenFileOrInspector = { onOpenFile(item) },
                         onTransferToOtherPane = if (otherPaneDirName.isNotEmpty()) {
@@ -2136,6 +2609,7 @@ private fun PaneContent(
                         onPasteClipboard = { targetDir -> onPasteClipboard(targetDir) },
                         onCopyToFolder = { onCopyToFolder(item) },
                         onMoveToFolder = { onMoveToFolder(item) },
+                        onShare = { onShare(item) },
                         onToggleFavorite = { onToggleFavorite(item) },
                         onOpenWith = { FileUtils.openWithExternalApp(context, File(item.path)) },
                         onShowInfo = { onShowInfo(item) },
@@ -2172,7 +2646,7 @@ private fun PaneContent(
                         modifier = Modifier.size(18.dp)
                     )
                     Text(
-                        text = "Thả vào \"$destName\" để chọn Copy hoặc Cắt",
+                        text = "Thả vào \"$destName\" để Cắt / Sao chép / Nén / Giải nén",
                         color = TextPrimary,
                         fontWeight = FontWeight.Bold,
                         fontSize = 12.5.sp
@@ -2188,6 +2662,8 @@ private fun ItemActionsDropdownMenu(
     expanded: Boolean,
     onDismiss: () -> Unit,
     item: FileItem,
+    isSelected: Boolean,
+    selectedItemsList: List<FileItem>,
     currentDir: File,
     clipboard: ClipboardState?,
     otherPaneDirName: String,
@@ -2199,6 +2675,7 @@ private fun ItemActionsDropdownMenu(
     onPasteClipboard: (File) -> Unit,
     onCopyToFolder: () -> Unit,
     onMoveToFolder: () -> Unit,
+    onShare: () -> Unit,
     onToggleFavorite: () -> Unit,
     onOpenWith: () -> Unit,
     onCompress: () -> Unit,
@@ -2209,6 +2686,12 @@ private fun ItemActionsDropdownMenu(
     onDelete: () -> Unit
 ) {
     val context = LocalContext.current
+    val batchCount = if (isSelected && selectedItemsList.size > 1) selectedItemsList.size else 1
+    val countSuffix = if (batchCount > 1) " ($batchCount mục)" else ""
+    val shareableCount = if (isSelected && selectedItemsList.isNotEmpty()) {
+        selectedItemsList.count { !it.isDirectory }
+    } else if (item.isDirectory) 0 else 1
+
     val isApk = !item.isDirectory && (item.extension.equals("apk", ignoreCase = true) || item.fileType == FileType.APK)
     val isArchive = !item.isDirectory && (
         item.fileType == FileType.ARCHIVE ||
@@ -2264,7 +2747,7 @@ private fun ItemActionsDropdownMenu(
 
         if (onTransferToOtherPane != null) {
             DropdownMenuItem(
-                text = { Text("Sao chép sang $otherPaneDirName", color = CyanAccent) },
+                text = { Text("Sao chép$countSuffix sang $otherPaneDirName", color = CyanAccent) },
                 leadingIcon = { Icon(Icons.Default.ContentCopy, null, tint = CyanAccent) },
                 onClick = {
                     onDismiss()
@@ -2272,7 +2755,7 @@ private fun ItemActionsDropdownMenu(
                 }
             )
             DropdownMenuItem(
-                text = { Text("Di chuyển sang $otherPaneDirName", color = ElectricBlue) },
+                text = { Text("Di chuyển$countSuffix sang $otherPaneDirName", color = ElectricBlue) },
                 leadingIcon = { Icon(Icons.AutoMirrored.Filled.ArrowForward, null, tint = ElectricBlue) },
                 onClick = {
                     onDismiss()
@@ -2283,7 +2766,7 @@ private fun ItemActionsDropdownMenu(
         }
 
         DropdownMenuItem(
-            text = { Text("Sao chép (Copy)", color = CyanAccent, fontWeight = FontWeight.Medium) },
+            text = { Text("Sao chép (Copy)$countSuffix", color = CyanAccent, fontWeight = FontWeight.Medium) },
             leadingIcon = { Icon(Icons.Default.ContentCopy, null, tint = CyanAccent) },
             onClick = {
                 onDismiss()
@@ -2291,7 +2774,7 @@ private fun ItemActionsDropdownMenu(
             }
         )
         DropdownMenuItem(
-            text = { Text("Cắt (Di chuyển)", color = GoldAccent, fontWeight = FontWeight.Medium) },
+            text = { Text("Cắt (Di chuyển)$countSuffix", color = GoldAccent, fontWeight = FontWeight.Medium) },
             leadingIcon = { Icon(Icons.Default.ContentCut, null, tint = GoldAccent) },
             onClick = {
                 onDismiss()
@@ -2315,7 +2798,7 @@ private fun ItemActionsDropdownMenu(
             )
         }
         DropdownMenuItem(
-            text = { Text("Sao chép đến thư mục...", color = TextPrimary) },
+            text = { Text("Sao chép đến thư mục...$countSuffix", color = TextPrimary) },
             leadingIcon = { Icon(Icons.Default.FileCopy, null, tint = ElectricBlue) },
             onClick = {
                 onDismiss()
@@ -2323,7 +2806,7 @@ private fun ItemActionsDropdownMenu(
             }
         )
         DropdownMenuItem(
-            text = { Text("Di chuyển đến thư mục...", color = TextPrimary) },
+            text = { Text("Di chuyển đến thư mục...$countSuffix", color = TextPrimary) },
             leadingIcon = { Icon(Icons.AutoMirrored.Filled.DriveFileMove, null, tint = GoldAccent) },
             onClick = {
                 onDismiss()
@@ -2353,7 +2836,7 @@ private fun ItemActionsDropdownMenu(
         }
 
         DropdownMenuItem(
-            text = { Text("Nén thành tệp lưu trữ...", color = ColorWarningAmber) },
+            text = { Text("Nén thành tệp lưu trữ...$countSuffix", color = ColorWarningAmber) },
             leadingIcon = { Icon(Icons.Default.FolderZip, null, tint = ColorWarningAmber) },
             onClick = {
                 onDismiss()
@@ -2361,15 +2844,14 @@ private fun ItemActionsDropdownMenu(
             }
         )
 
-        if (!item.isDirectory) {
+        if (shareableCount > 0) {
+            val shareLabel = if (shareableCount > 1) "Chia sẻ ($shareableCount tệp)" else "Chia sẻ"
             DropdownMenuItem(
-                text = { Text("Chia sẻ", color = TextPrimary) },
+                text = { Text(shareLabel, color = TextPrimary) },
                 leadingIcon = { Icon(Icons.Default.Share, null, tint = CyanAccent) },
                 onClick = {
                     onDismiss()
-                    if (!FileUtils.shareFile(context, File(item.path))) {
-                        Toast.makeText(context, "Không thể chia sẻ tệp này", Toast.LENGTH_SHORT).show()
-                    }
+                    onShare()
                 }
             )
         }
@@ -2410,7 +2892,7 @@ private fun ItemActionsDropdownMenu(
         HorizontalDivider(color = DocumentsUIDivider)
 
         DropdownMenuItem(
-            text = { Text("Xóa", color = ColorErrorRed, fontWeight = FontWeight.Medium) },
+            text = { Text("Xóa$countSuffix", color = ColorErrorRed, fontWeight = FontWeight.Medium) },
             leadingIcon = { Icon(Icons.Default.Delete, null, tint = ColorErrorRed) },
             onClick = {
                 onDismiss()
@@ -2427,6 +2909,8 @@ private fun ItemActionsDropdownMenu(
 @Composable
 private fun DocumentsUIListItem(
     item: FileItem,
+    isSelected: Boolean,
+    selectedItemsList: List<FileItem>,
     currentDir: File,
     clipboard: ClipboardState?,
     windowInstanceId: String,
@@ -2434,6 +2918,7 @@ private fun DocumentsUIListItem(
     onFolderHoverChanged: (Boolean) -> Unit,
     onCrossWindowDropOnFolder: (List<String>, File) -> Unit,
     onClick: () -> Unit,
+    onLongClickSelect: () -> Unit,
     onOpenFileOrInspector: () -> Unit,
     onTransferToOtherPane: ((Boolean) -> Unit)?,
     otherPaneDirName: String,
@@ -2442,6 +2927,7 @@ private fun DocumentsUIListItem(
     onPasteClipboard: (File) -> Unit,
     onCopyToFolder: () -> Unit,
     onMoveToFolder: () -> Unit,
+    onShare: () -> Unit,
     onToggleFavorite: () -> Unit,
     onOpenWith: () -> Unit,
     onShowInfo: () -> Unit,
@@ -2455,6 +2941,9 @@ private fun DocumentsUIListItem(
 
     val currentOnFolderHoverChanged by rememberUpdatedState(onFolderHoverChanged)
     val currentOnCrossWindowDropOnFolder by rememberUpdatedState(onCrossWindowDropOnFolder)
+    val currentSelectedItems by rememberUpdatedState(selectedItemsList)
+    val textMeasurer = rememberTextMeasurer()
+    val haptic = LocalHapticFeedback.current
 
     val folderDropCallback = remember(item.path, windowInstanceId) {
         object : DragAndDropTarget {
@@ -2485,11 +2974,16 @@ private fun DocumentsUIListItem(
 
     Surface(
         shape = RoundedCornerShape(12.dp),
-        color = if (isFolderDropHovered) GoldAccent.copy(alpha = 0.2f) else CharcoalSurface,
+        color = when {
+            isFolderDropHovered -> GoldAccent.copy(alpha = 0.2f)
+            isSelected -> ElectricBlue.copy(alpha = 0.22f)
+            else -> CharcoalSurface
+        },
         border = BorderStroke(
-            width = if (isFolderDropHovered) 1.5.dp else 1.dp,
+            width = if (isFolderDropHovered || isSelected) 1.5.dp else 1.dp,
             color = when {
                 isFolderDropHovered -> GoldAccent
+                isSelected -> ElectricBlue
                 item.isDirectory -> GoldAccent.copy(alpha = 0.30f)
                 else -> CharcoalSurfaceHighlight
             }
@@ -2509,9 +3003,109 @@ private fun DocumentsUIListItem(
                     Modifier
                 }
             )
+            .then(
+                if (isSelected) {
+                    Modifier.dragAndDropSource(
+                        drawDragDecoration = {
+                            val itemsSnapshot = currentSelectedItems
+                            val dragCount = itemsSnapshot.size.coerceAtLeast(1)
+                            val titleText = if (dragCount == 1) {
+                                itemsSnapshot.firstOrNull()?.name ?: item.name
+                            } else {
+                                "Đang nhấc $dragCount mục"
+                            }
+                            val shadowOff = 4.dp.toPx()
+                            val cardW = (size.width - shadowOff).coerceAtLeast(120.dp.toPx())
+                            val cardH = (size.height - shadowOff).coerceAtLeast(44.dp.toPx())
+                            val radius = CornerRadius(14.dp.toPx(), 14.dp.toPx())
+
+                            drawRoundRect(
+                                color = ObsidianDeep.copy(alpha = 0.72f),
+                                topLeft = Offset(shadowOff, shadowOff),
+                                size = androidx.compose.ui.geometry.Size(cardW, cardH),
+                                cornerRadius = radius
+                            )
+                            drawRoundRect(
+                                color = Color(0xFF0E2544),
+                                topLeft = Offset.Zero,
+                                size = androidx.compose.ui.geometry.Size(cardW, cardH),
+                                cornerRadius = radius
+                            )
+                            drawRoundRect(
+                                color = CyanGlow,
+                                topLeft = Offset.Zero,
+                                size = androidx.compose.ui.geometry.Size(cardW, cardH),
+                                cornerRadius = radius,
+                                style = Stroke(width = 2.dp.toPx())
+                            )
+
+                            val badgeRadius = 15.dp.toPx()
+                            val badgeCenter = Offset(24.dp.toPx(), cardH / 2f)
+                            drawCircle(
+                                color = ElectricBlue,
+                                radius = badgeRadius,
+                                center = badgeCenter
+                            )
+                            val countLayout = textMeasurer.measure(
+                                text = AnnotatedString("$dragCount"),
+                                style = TextStyle(color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                            )
+                            drawText(
+                                textLayoutResult = countLayout,
+                                topLeft = Offset(
+                                    badgeCenter.x - countLayout.size.width / 2f,
+                                    badgeCenter.y - countLayout.size.height / 2f
+                                )
+                            )
+
+                            val textStartX = 48.dp.toPx()
+                            val availTextW = (cardW - textStartX - 12.dp.toPx()).toInt().coerceAtLeast(40)
+                            val titleLayout = textMeasurer.measure(
+                                text = AnnotatedString(titleText),
+                                style = TextStyle(color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                constraints = androidx.compose.ui.unit.Constraints(maxWidth = availTextW)
+                            )
+                            val subLayout = textMeasurer.measure(
+                                text = AnnotatedString("Kéo đến thư mục hoặc cửa sổ đích để thả"),
+                                style = TextStyle(color = CyanAccent, fontSize = 11.sp),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                constraints = androidx.compose.ui.unit.Constraints(maxWidth = availTextW)
+                            )
+                            val totalH = titleLayout.size.height + 2.dp.toPx() + subLayout.size.height
+                            val startY = ((cardH - totalH) / 2f).coerceAtLeast(4.dp.toPx())
+                            drawText(titleLayout, topLeft = Offset(textStartX, startY))
+                            drawText(subLayout, topLeft = Offset(textStartX, startY + titleLayout.size.height + 2.dp.toPx()))
+                        }
+                    ) {
+                        detectDragGesturesAfterLongPress(
+                            onDragStart = {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                val itemsToDrag = if (currentSelectedItems.isNotEmpty()) currentSelectedItems else listOf(item)
+                                startTransfer(
+                                    DragAndDropTransferData(
+                                        clipData = CrossWindowTransferBus.buildClipData(windowInstanceId, itemsToDrag),
+                                        flags = View.DRAG_FLAG_GLOBAL
+                                    )
+                                )
+                            },
+                            onDrag = { _, _ -> }
+                        )
+                    }
+                } else {
+                    Modifier
+                }
+            )
             .combinedClickable(
                 onClick = onClick,
-                onLongClick = { showItemMenu = true }
+                onLongClick = if (isSelected) null else {
+                    {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        onLongClickSelect()
+                    }
+                }
             )
     ) {
         Row(
@@ -2520,7 +3114,7 @@ private fun DocumentsUIListItem(
                 .padding(start = 12.dp, end = 2.dp, top = 8.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            FileIcon(item = item, isSelected = false, modifier = Modifier.size(38.dp))
+            FileIcon(item = item, isSelected = isSelected, modifier = Modifier.size(38.dp))
 
             Spacer(modifier = Modifier.width(12.dp))
 
@@ -2573,6 +3167,8 @@ private fun DocumentsUIListItem(
                     expanded = showItemMenu,
                     onDismiss = { showItemMenu = false },
                     item = item,
+                    isSelected = isSelected,
+                    selectedItemsList = selectedItemsList,
                     currentDir = currentDir,
                     clipboard = clipboard,
                     otherPaneDirName = otherPaneDirName,
@@ -2584,6 +3180,7 @@ private fun DocumentsUIListItem(
                     onPasteClipboard = onPasteClipboard,
                     onCopyToFolder = onCopyToFolder,
                     onMoveToFolder = onMoveToFolder,
+                    onShare = onShare,
                     onToggleFavorite = onToggleFavorite,
                     onOpenWith = onOpenWith,
                     onCompress = onCompress,
@@ -2605,6 +3202,8 @@ private fun DocumentsUIListItem(
 @Composable
 private fun GridFileCard(
     item: FileItem,
+    isSelected: Boolean,
+    selectedItemsList: List<FileItem>,
     currentDir: File,
     clipboard: ClipboardState?,
     windowInstanceId: String,
@@ -2612,6 +3211,7 @@ private fun GridFileCard(
     onFolderHoverChanged: (Boolean) -> Unit,
     onCrossWindowDropOnFolder: (List<String>, File) -> Unit,
     onClick: () -> Unit,
+    onLongClickSelect: () -> Unit,
     onOpenFileOrInspector: () -> Unit,
     onTransferToOtherPane: ((Boolean) -> Unit)?,
     otherPaneDirName: String,
@@ -2620,6 +3220,7 @@ private fun GridFileCard(
     onPasteClipboard: (File) -> Unit,
     onCopyToFolder: () -> Unit,
     onMoveToFolder: () -> Unit,
+    onShare: () -> Unit,
     onToggleFavorite: () -> Unit,
     onOpenWith: () -> Unit,
     onShowInfo: () -> Unit,
@@ -2632,6 +3233,9 @@ private fun GridFileCard(
     var showItemMenu by remember { mutableStateOf(false) }
     val currentOnFolderHoverChanged by rememberUpdatedState(onFolderHoverChanged)
     val currentOnCrossWindowDropOnFolder by rememberUpdatedState(onCrossWindowDropOnFolder)
+    val currentSelectedItems by rememberUpdatedState(selectedItemsList)
+    val textMeasurer = rememberTextMeasurer()
+    val haptic = LocalHapticFeedback.current
 
     val folderDropCallback = remember(item.path, windowInstanceId) {
         object : DragAndDropTarget {
@@ -2662,11 +3266,16 @@ private fun GridFileCard(
 
     Surface(
         shape = RoundedCornerShape(12.dp),
-        color = if (isFolderDropHovered) GoldAccent.copy(alpha = 0.22f) else CharcoalSurface,
+        color = when {
+            isFolderDropHovered -> GoldAccent.copy(alpha = 0.22f)
+            isSelected -> ElectricBlue.copy(alpha = 0.22f)
+            else -> CharcoalSurface
+        },
         border = BorderStroke(
-            width = if (isFolderDropHovered) 1.5.dp else 1.1.dp,
+            width = if (isFolderDropHovered || isSelected) 1.5.dp else 1.1.dp,
             color = when {
                 isFolderDropHovered -> GoldAccent
+                isSelected -> ElectricBlue
                 item.isDirectory -> GoldAccent.copy(alpha = 0.38f)
                 else -> CharcoalSurfaceHighlight
             }
@@ -2686,9 +3295,97 @@ private fun GridFileCard(
                     Modifier
                 }
             )
+            .then(
+                if (isSelected) {
+                    Modifier.dragAndDropSource(
+                        drawDragDecoration = {
+                            val itemsSnapshot = currentSelectedItems
+                            val dragCount = itemsSnapshot.size.coerceAtLeast(1)
+                            val shadowOff = 4.dp.toPx()
+                            val cardW = (size.width - shadowOff).coerceAtLeast(64.dp.toPx())
+                            val cardH = (size.height - shadowOff).coerceAtLeast(64.dp.toPx())
+                            val radius = CornerRadius(14.dp.toPx(), 14.dp.toPx())
+
+                            drawRoundRect(
+                                color = ObsidianDeep.copy(alpha = 0.72f),
+                                topLeft = Offset(shadowOff, shadowOff),
+                                size = androidx.compose.ui.geometry.Size(cardW, cardH),
+                                cornerRadius = radius
+                            )
+                            drawRoundRect(
+                                color = Color(0xFF0E2544),
+                                topLeft = Offset.Zero,
+                                size = androidx.compose.ui.geometry.Size(cardW, cardH),
+                                cornerRadius = radius
+                            )
+                            drawRoundRect(
+                                color = CyanGlow,
+                                topLeft = Offset.Zero,
+                                size = androidx.compose.ui.geometry.Size(cardW, cardH),
+                                cornerRadius = radius,
+                                style = Stroke(width = 2.dp.toPx())
+                            )
+
+                            val badgeRadius = 18.dp.toPx()
+                            val badgeCenter = Offset(cardW / 2f, cardH * 0.38f)
+                            drawCircle(
+                                color = ElectricBlue,
+                                radius = badgeRadius,
+                                center = badgeCenter
+                            )
+                            val countLayout = textMeasurer.measure(
+                                text = AnnotatedString("$dragCount"),
+                                style = TextStyle(color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+                            )
+                            drawText(
+                                textLayoutResult = countLayout,
+                                topLeft = Offset(
+                                    badgeCenter.x - countLayout.size.width / 2f,
+                                    badgeCenter.y - countLayout.size.height / 2f
+                                )
+                            )
+                            val labelLayout = textMeasurer.measure(
+                                text = AnnotatedString("Nhấc $dragCount mục"),
+                                style = TextStyle(color = CyanAccent, fontSize = 11.sp, fontWeight = FontWeight.Bold),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                constraints = androidx.compose.ui.unit.Constraints(maxWidth = (cardW - 12.dp.toPx()).toInt().coerceAtLeast(32))
+                            )
+                            drawText(
+                                textLayoutResult = labelLayout,
+                                topLeft = Offset(
+                                    (cardW - labelLayout.size.width) / 2f,
+                                    badgeCenter.y + badgeRadius + 8.dp.toPx()
+                                )
+                            )
+                        }
+                    ) {
+                        detectDragGesturesAfterLongPress(
+                            onDragStart = {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                val itemsToDrag = if (currentSelectedItems.isNotEmpty()) currentSelectedItems else listOf(item)
+                                startTransfer(
+                                    DragAndDropTransferData(
+                                        clipData = CrossWindowTransferBus.buildClipData(windowInstanceId, itemsToDrag),
+                                        flags = View.DRAG_FLAG_GLOBAL
+                                    )
+                                )
+                            },
+                            onDrag = { _, _ -> }
+                        )
+                    }
+                } else {
+                    Modifier
+                }
+            )
             .combinedClickable(
                 onClick = onClick,
-                onLongClick = { showItemMenu = true }
+                onLongClick = if (isSelected) null else {
+                    {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        onLongClickSelect()
+                    }
+                }
             )
     ) {
         Box(modifier = Modifier.fillMaxWidth()) {
@@ -2698,7 +3395,7 @@ private fun GridFileCard(
                     .padding(start = 8.dp, end = 8.dp, top = 14.dp, bottom = 10.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                FileIcon(item = item, isSelected = false, modifier = Modifier.size(42.dp))
+                FileIcon(item = item, isSelected = isSelected, modifier = Modifier.size(42.dp))
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
                     text = item.name,
@@ -2739,6 +3436,8 @@ private fun GridFileCard(
                     expanded = showItemMenu,
                     onDismiss = { showItemMenu = false },
                     item = item,
+                    isSelected = isSelected,
+                    selectedItemsList = selectedItemsList,
                     currentDir = currentDir,
                     clipboard = clipboard,
                     otherPaneDirName = otherPaneDirName,
@@ -2750,6 +3449,7 @@ private fun GridFileCard(
                     onPasteClipboard = onPasteClipboard,
                     onCopyToFolder = onCopyToFolder,
                     onMoveToFolder = onMoveToFolder,
+                    onShare = onShare,
                     onToggleFavorite = onToggleFavorite,
                     onOpenWith = onOpenWith,
                     onCompress = onCompress,
